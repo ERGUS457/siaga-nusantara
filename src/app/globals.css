@@ -232,6 +232,8 @@
   line-height: 1;
   font-variant-numeric: tabular-nums;
   color: var(--color-ink);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .sn-quake-loc {
