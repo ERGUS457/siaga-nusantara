@@ -1,12 +1,14 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { MapPin, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Layers, MapPin, RotateCcw, X } from "lucide-react";
+import type LType from "leaflet";
 import type {
   BmkgQuake,
   DisasterReport,
   EmergencyShelter,
 } from "@/lib/types";
+import "leaflet/dist/leaflet.css";
 import "./siaga-components.css";
 
 export type IndonesiaSurveyMapProps = {
@@ -18,48 +20,45 @@ export type IndonesiaSurveyMapProps = {
 };
 
 type Layer = "all" | "quakes" | "reports" | "shelters";
+type Basemap = "street" | "topo";
 type SelectedItem =
   | { kind: "quake"; quake: BmkgQuake }
   | { kind: "report"; report: DisasterReport }
   | { kind: "shelter"; shelter: EmergencyShelter };
 
-const WIDTH = 760;
-const HEIGHT = 440;
+const INDONESIA_CENTER: [number, number] = [-2.5, 118.0];
+const INDONESIA_ZOOM = 5;
 
-function project(lon: number, lat: number) {
-  const x = ((lon - 94) / 48) * WIDTH;
-  const y = ((6.5 - lat) / 18) * HEIGHT;
-  return { x, y };
-}
+const BASEMAP_TILES: Record<Basemap, { url: string; attribution: string }> = {
+  street: {
+    url: "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+    attribution:
+      '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a>',
+  },
+  topo: {
+    url: "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
+    attribution:
+      '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a>, <a href="https://opentopomap.org" target="_blank" rel="noreferrer">OpenTopoMap</a>',
+  },
+};
 
 function formatDate(value: string) {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value || "Waktu belum tersedia";
-  return new Intl.DateTimeFormat("id-ID", {
-    day: "numeric",
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return parsed.toLocaleString("id-ID", {
+    day: "2-digit",
     month: "short",
-    year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
-  }).format(date);
+  });
 }
 
-function severityLabel(value: DisasterReport["severity"]) {
-  if (value === "awas") return "Awas";
-  if (value === "siaga") return "Siaga";
-  return "Waspada";
-}
-
-function disasterLabel(value: DisasterReport["disaster_type"]) {
-  const labels: Record<DisasterReport["disaster_type"], string> = {
-    gempa: "Gempa bumi",
-    banjir: "Banjir",
-    longsor: "Tanah longsor",
-    gunung_api: "Gunung api",
-    angin_kencang: "Angin kencang",
-    kebakaran: "Kebakaran",
-  };
-  return labels[value];
+function escapeHtml(text: string) {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
 }
 
 export default function IndonesiaSurveyMap({
@@ -70,320 +69,406 @@ export default function IndonesiaSurveyMap({
   onSelectQuake,
 }: IndonesiaSurveyMapProps) {
   const [layer, setLayer] = useState<Layer>("all");
-  const [selected, setSelected] = useState<SelectedItem | null>(null);
+  const [basemap, setBasemap] = useState<Basemap>("street");
+  const [manualSelection, setManualSelection] = useState<SelectedItem | null>(
+    null
+  );
+  const [dismissedQuakeId, setDismissedQuakeId] = useState<string | null>(null);
+  const [mapReady, setMapReady] = useState(false);
 
-  const islandPaths = useMemo(
-    () => [
-      "M112 108 C96 126 78 158 88 188 C98 215 122 236 136 268 C149 296 138 326 154 348 C162 360 180 350 177 328 C171 298 180 260 192 224 C204 188 198 152 184 126 C168 98 130 92 112 108 Z",
-      "M188 300 C232 298 278 310 320 316 C362 322 400 338 420 351 C392 362 342 358 303 350 C260 342 216 328 188 300 Z",
-      "M300 118 C340 102 390 102 430 112 C462 120 474 142 455 162 C434 184 394 176 360 164 C328 152 304 140 300 118 Z",
-      "M474 180 C492 162 518 166 530 188 C540 205 528 224 510 228 C492 230 460 208 474 180 Z",
-      "M520 190 C548 178 576 194 586 214 C598 238 584 258 562 250 C544 244 526 224 520 190 Z",
-      "M565 300 C584 284 606 286 622 300 C638 314 628 334 606 342 C584 350 558 334 565 300 Z",
-      "M612 216 C622 204 640 208 650 222 C662 238 658 258 642 270 C628 282 612 270 610 250 C608 238 604 224 612 216 Z",
-      "M642 118 C680 108 718 122 730 148 C742 178 716 208 694 226 C672 244 650 232 638 208 C626 182 628 146 642 118 Z",
-    ],
-    [],
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const leafletRef = useRef<typeof LType | null>(null);
+  const mapRef = useRef<LType.Map | null>(null);
+  const tileLayerRef = useRef<LType.TileLayer | null>(null);
+  const markersGroupRef = useRef<LType.LayerGroup | null>(null);
+
+  const validReports = useMemo(
+    () =>
+      reports.filter(
+        (report) =>
+          typeof report.latitude === "number" &&
+          typeof report.longitude === "number"
+      ),
+    [reports]
   );
 
-  function selectQuake(quake: BmkgQuake) {
-    setSelected({ kind: "quake", quake });
-    onSelectQuake?.(quake);
-  }
+  const selected = useMemo<SelectedItem | null>(() => {
+    if (manualSelection) return manualSelection;
+    if (selectedQuakeId && selectedQuakeId !== dismissedQuakeId) {
+      const quake = quakes.find((item) => item.id === selectedQuakeId);
+      if (quake) return { kind: "quake", quake };
+    }
+    return null;
+  }, [dismissedQuakeId, manualSelection, quakes, selectedQuakeId]);
+
+  const showQuakes = layer === "all" || layer === "quakes";
+  const showReports = layer === "all" || layer === "reports";
+  const showShelters = layer === "all" || layer === "shelters";
+
+  // Initialize Leaflet map once on client
+  useEffect(() => {
+    let cancelled = false;
+
+    async function initMap() {
+      if (!containerRef.current || mapRef.current) return;
+      const L = (await import("leaflet")).default;
+      if (cancelled || !containerRef.current) return;
+
+      leafletRef.current = L;
+      const map = L.map(containerRef.current, {
+        center: INDONESIA_CENTER,
+        zoom: INDONESIA_ZOOM,
+        minZoom: 4,
+        maxZoom: 18,
+        zoomControl: true,
+        scrollWheelZoom: true,
+      });
+
+      const tiles = L.tileLayer(BASEMAP_TILES.street.url, {
+        attribution: BASEMAP_TILES.street.attribution,
+        maxZoom: 18,
+      }).addTo(map);
+
+      const group = L.layerGroup().addTo(map);
+
+      mapRef.current = map;
+      tileLayerRef.current = tiles;
+      markersGroupRef.current = group;
+      setMapReady(true);
+    }
+
+    void initMap();
+
+    return () => {
+      cancelled = true;
+      if (mapRef.current) {
+        mapRef.current.remove();
+        mapRef.current = null;
+        tileLayerRef.current = null;
+        markersGroupRef.current = null;
+      }
+    };
+  }, []);
+
+  // Switch basemap tiles
+  useEffect(() => {
+    const L = leafletRef.current;
+    const map = mapRef.current;
+    if (!mapReady || !L || !map) return;
+
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+    }
+    tileLayerRef.current = L.tileLayer(BASEMAP_TILES[basemap].url, {
+      attribution: BASEMAP_TILES[basemap].attribution,
+      maxZoom: basemap === "topo" ? 17 : 18,
+    }).addTo(map);
+  }, [basemap, mapReady]);
+
+  // Render markers whenever data/filter/selection changes
+  useEffect(() => {
+    const L = leafletRef.current;
+    const group = markersGroupRef.current;
+    if (!mapReady || !L || !group) return;
+
+    group.clearLayers();
+
+    if (showShelters) {
+      for (const shelter of shelters) {
+        const isSelected =
+          selected?.kind === "shelter" && selected.shelter.id === shelter.id;
+        const icon = L.divIcon({
+          className: "sn-leaflet-pin-wrap",
+          html: `<span class="sn-lpin sn-lpin--shelter${isSelected ? " is-selected" : ""}" title="${escapeHtml(shelter.name)}"></span>`,
+          iconSize: [22, 22],
+          iconAnchor: [11, 11],
+        });
+        const marker = L.marker([shelter.latitude, shelter.longitude], { icon });
+        marker.bindTooltip(`${shelter.name} (${shelter.city})`, {
+          direction: "top",
+          offset: [0, -10],
+        });
+        marker.on("click", () => {
+          setManualSelection({ kind: "shelter", shelter });
+        });
+        marker.addTo(group);
+      }
+    }
+
+    if (showReports) {
+      for (const report of validReports) {
+        if (report.latitude == null || report.longitude == null) continue;
+        const isSelected =
+          selected?.kind === "report" && selected.report.id === report.id;
+        const icon = L.divIcon({
+          className: "sn-leaflet-pin-wrap",
+          html: `<span class="sn-lpin sn-lpin--report${isSelected ? " is-selected" : ""}" title="${escapeHtml(report.location_detail)}"></span>`,
+          iconSize: [20, 20],
+          iconAnchor: [10, 10],
+        });
+        const marker = L.marker([report.latitude, report.longitude], { icon });
+        marker.bindTooltip(`${report.disaster_type}: ${report.location_detail}`, {
+          direction: "top",
+          offset: [0, -10],
+        });
+        marker.on("click", () => {
+          setManualSelection({ kind: "report", report });
+        });
+        marker.addTo(group);
+      }
+    }
+
+    if (showQuakes) {
+      for (const quake of quakes) {
+        const isSelected =
+          selected?.kind === "quake" && selected.quake.id === quake.id;
+        const size = Math.max(20, Math.min(38, Math.round(quake.magnitude * 5.2)));
+        const icon = L.divIcon({
+          className: "sn-leaflet-pin-wrap",
+          html: `<span class="sn-lpin sn-lpin--quake${isSelected ? " is-selected" : ""}${quake.hasTsunamiPotential ? " is-tsunami" : ""}" style="width:${size}px;height:${size}px">${quake.magnitude.toFixed(1)}</span>`,
+          iconSize: [size, size],
+          iconAnchor: [size / 2, size / 2],
+        });
+        const marker = L.marker([quake.lat, quake.lon], {
+          icon,
+          zIndexOffset: isSelected ? 1000 : Math.round(quake.magnitude * 50),
+        });
+        marker.bindTooltip(`M ${quake.magnitude.toFixed(1)} ${quake.wilayah}`, {
+          direction: "top",
+          offset: [0, -size / 2],
+        });
+        marker.on("click", () => {
+          setDismissedQuakeId(null);
+          setManualSelection({ kind: "quake", quake });
+          onSelectQuake?.(quake);
+        });
+        marker.addTo(group);
+      }
+    }
+  }, [
+    mapReady,
+    onSelectQuake,
+    quakes,
+    selected,
+    shelters,
+    showQuakes,
+    showReports,
+    showShelters,
+    validReports,
+  ]);
+
+  // Smoothly pan to quake when selected from external table
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!mapReady || !map || !selectedQuakeId) return;
+    const quake = quakes.find((q) => q.id === selectedQuakeId);
+    if (!quake) return;
+    map.flyTo([quake.lat, quake.lon], Math.max(map.getZoom(), 6), {
+      duration: 0.75,
+    });
+  }, [mapReady, quakes, selectedQuakeId]);
+
+  const handleResetView = () => {
+    mapRef.current?.flyTo(INDONESIA_CENTER, INDONESIA_ZOOM, { duration: 0.6 });
+  };
 
   return (
-    <section className="sn-survey-map" aria-label="Peta survei Indonesia">
+    <section
+      className="sn-survey-map"
+      aria-label="Peta interaktif kebencanaan Indonesia"
+    >
       <div className="sn-map-toolbar">
         <div className="sn-map-title">
-          <MapPin aria-hidden="true" size={20} />
+          <MapPin size={20} aria-hidden="true" />
           <div>
-            <p>Peta situasi lapangan</p>
-            <span>Data aktif di seluruh kepulauan</span>
+            <p>Peta Kebencanaan Indonesia</p>
+            <span>OpenStreetMap asli, zoom &amp; geser bebas</span>
           </div>
         </div>
-        <div className="sn-map-filters" aria-label="Filter lapisan peta">
+
+        <div className="sn-map-filters" role="group" aria-label="Filter lapisan peta">
           {(
             [
               ["all", "Semua"],
-              ["quakes", "Gempa BMKG"],
-              ["reports", "Laporan Warga"],
-              ["shelters", "Posko Evakuasi"],
+              ["quakes", `Gempa (${quakes.length})`],
+              ["reports", `Laporan (${validReports.length})`],
+              ["shelters", `Posko (${shelters.length})`],
             ] as const
-          ).map(([value, label]) => (
+          ).map(([key, label]) => (
             <button
-              key={value}
+              key={key}
               type="button"
-              className={layer === value ? "sn-filter is-active" : "sn-filter"}
-              aria-pressed={layer === value}
-              onClick={() => setLayer(value)}
+              className={`sn-filter${layer === key ? " is-active" : ""}`}
+              aria-pressed={layer === key}
+              onClick={() => setLayer(key)}
             >
               {label}
             </button>
           ))}
+          <button
+            type="button"
+            className="sn-filter"
+            onClick={() =>
+              setBasemap((prev) => (prev === "street" ? "topo" : "street"))
+            }
+            title="Ganti gaya peta"
+          >
+            <Layers size={14} aria-hidden="true" />
+            {basemap === "street" ? "Topografi" : "Peta jalan"}
+          </button>
+          <button
+            type="button"
+            className="sn-filter"
+            onClick={handleResetView}
+            title="Kembali ke seluruh Indonesia"
+            aria-label="Reset tampilan peta Indonesia"
+          >
+            <RotateCcw size={14} aria-hidden="true" />
+          </button>
         </div>
       </div>
 
       <div className="sn-map-canvas">
-        <svg
-          viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
-          role="img"
-          aria-label="Peta kepulauan Indonesia dengan titik gempa, laporan warga, dan posko"
-        >
-          <rect className="sn-map-water" x="0" y="0" width={WIDTH} height={HEIGHT} />
-          {Array.from({ length: 8 }, (_, index) => (
-            <line
-              key={`lon-${index}`}
-              className="sn-map-grid"
-              x1={(index + 1) * 80}
-              y1="0"
-              x2={(index + 1) * 80}
-              y2={HEIGHT}
-            />
-          ))}
-          {Array.from({ length: 5 }, (_, index) => (
-            <line
-              key={`lat-${index}`}
-              className="sn-map-grid"
-              x1="0"
-              y1={(index + 1) * 70}
-              x2={WIDTH}
-              y2={(index + 1) * 70}
-            />
-          ))}
-          {[
-            "M20 360 C180 300 280 390 420 320 C560 250 650 300 740 220",
-            "M20 410 C170 350 300 430 470 360 C590 310 680 350 740 290",
-            "M70 80 C180 40 300 90 390 50 C520 0 620 60 730 30",
-          ].map((path) => (
-            <path key={path} className="sn-map-contour" d={path} />
-          ))}
+        <div
+          ref={containerRef}
+          className="sn-leaflet-host"
+          aria-label="Peta interaktif kepulauan Indonesia"
+        />
 
-          {islandPaths.map((path) => (
-            <path key={path} className="sn-map-island" d={path} />
-          ))}
+        {selected && (
+          <aside className="sn-survey-card" aria-live="polite">
+            <div className="sn-survey-card-head">
+              <div>
+                <p className="sn-survey-kicker">
+                  {selected.kind === "quake"
+                    ? "Catatan Gempa BMKG"
+                    : selected.kind === "report"
+                    ? "Catatan Laporan Warga"
+                    : "Catatan Posko Evakuasi"}
+                </p>
+                <h3>
+                  {selected.kind === "quake"
+                    ? `M ${selected.quake.magnitude.toFixed(1)} ${selected.quake.wilayah}`
+                    : selected.kind === "report"
+                    ? selected.report.location_detail
+                    : selected.shelter.name}
+                </h3>
+              </div>
+              <button
+                type="button"
+                className="sn-survey-card-close"
+                aria-label="Tutup catatan lokasi"
+                onClick={() => {
+                  if (selected.kind === "quake") {
+                    setDismissedQuakeId(selected.quake.id);
+                  }
+                  setManualSelection(null);
+                }}
+              >
+                <X size={18} aria-hidden="true" />
+              </button>
+            </div>
 
-          {(layer === "all" || layer === "quakes") &&
-            quakes.map((quake) => {
-              const point = project(quake.lon, quake.lat);
-              const radius = Math.max(5, Math.min(13, quake.magnitude * 1.7));
-              const isSelected =
-                selected?.kind === "quake" && selected.quake.id === quake.id
-                  ? true
-                  : selectedQuakeId === quake.id;
-              return (
-                <g
-                  key={quake.id}
-                  className={isSelected ? "sn-map-pin is-selected" : "sn-map-pin"}
-                  role="button"
-                  tabIndex={0}
-                  aria-label={`Gempa ${quake.magnitude} magnitudo di ${quake.wilayah}`}
-                  onClick={() => selectQuake(quake)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      selectQuake(quake);
-                    }
-                  }}
-                >
-                  <circle
-                    className="sn-quake-ring"
-                    cx={point.x}
-                    cy={point.y}
-                    r={radius + 5}
-                  />
-                  <circle
-                    className="sn-quake-pin"
-                    cx={point.x}
-                    cy={point.y}
-                    r={radius}
-                  />
-                </g>
-              );
-            })}
-
-          {(layer === "all" || layer === "reports") &&
-            reports.map((report) =>
-              report.latitude !== null && report.longitude !== null ? (
-                <g
-                  key={report.id}
-                  className="sn-map-pin"
-                  role="button"
-                  tabIndex={0}
-                  aria-label={`Laporan ${disasterLabel(report.disaster_type)} di ${report.location_detail}`}
-                  onClick={() => setSelected({ kind: "report", report })}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      setSelected({ kind: "report", report });
-                    }
-                  }}
-                >
-                  {(() => {
-                    const point = project(report.longitude, report.latitude);
-                    return (
-                      <>
-                        <rect
-                          className="sn-report-pin"
-                          x={point.x - 7}
-                          y={point.y - 7}
-                          width="14"
-                          height="14"
-                          rx="2"
-                          transform={`rotate(45 ${point.x} ${point.y})`}
-                        />
-                        <circle
-                          className="sn-report-dot"
-                          cx={point.x}
-                          cy={point.y}
-                          r="2.5"
-                        />
-                      </>
-                    );
-                  })()}
-                </g>
-              ) : null,
+            {selected.kind === "quake" && (
+              <dl className="sn-survey-specs">
+                <div>
+                  <dt>Koordinat</dt>
+                  <dd className="sn-mono">
+                    {selected.quake.lat.toFixed(2)}, {selected.quake.lon.toFixed(2)}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Waktu</dt>
+                  <dd className="sn-mono">
+                    {selected.quake.tanggal} {selected.quake.jam}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Kedalaman</dt>
+                  <dd className="sn-mono">{selected.quake.kedalaman}</dd>
+                </div>
+                <div>
+                  <dt>Status</dt>
+                  <dd>
+                    {selected.quake.hasTsunamiPotential
+                      ? "Waspada potensi tsunami"
+                      : selected.quake.potensi || "Tidak berpotensi tsunami"}
+                  </dd>
+                </div>
+              </dl>
             )}
 
-          {(layer === "all" || layer === "shelters") &&
-            shelters.map((shelter) => {
-              const point = project(shelter.longitude, shelter.latitude);
-              return (
-                <g
-                  key={shelter.id}
-                  className="sn-map-pin"
-                  role="button"
-                  tabIndex={0}
-                  aria-label={`Posko ${shelter.name}`}
-                  onClick={() => setSelected({ kind: "shelter", shelter })}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      setSelected({ kind: "shelter", shelter });
-                    }
-                  }}
-                >
-                  <path
-                    className="sn-shelter-pin"
-                    d={`M${point.x} ${point.y - 11} L${point.x + 10} ${point.y + 9} L${point.x - 10} ${point.y + 9} Z`}
-                  />
-                  <circle
-                    className="sn-shelter-dot"
-                    cx={point.x}
-                    cy={point.y + 3}
-                    r="2"
-                  />
-                </g>
-              );
-            })}
-        </svg>
+            {selected.kind === "report" && (
+              <dl className="sn-survey-specs">
+                <div>
+                  <dt>Koordinat</dt>
+                  <dd className="sn-mono">
+                    {selected.report.latitude?.toFixed(3)},{" "}
+                    {selected.report.longitude?.toFixed(3)}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Waktu</dt>
+                  <dd className="sn-mono">
+                    {formatDate(selected.report.created_at)}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Status</dt>
+                  <dd>
+                    {selected.report.severity}
+                    {selected.report.needs_help ? " (butuh bantuan)" : ""}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Keterangan</dt>
+                  <dd>{selected.report.description}</dd>
+                </div>
+              </dl>
+            )}
 
-        {selected ? (
-          <aside className="sn-survey-card" aria-live="polite">
-            <button
-              type="button"
-              className="sn-survey-card-close"
-              aria-label="Tutup catatan survei"
-              onClick={() => setSelected(null)}
-            >
-              <X aria-hidden="true" size={18} />
-            </button>
-
-            {selected.kind === "quake" ? (
-              <>
-                <p className="sn-survey-kind">Gempa BMKG</p>
-                <h3>Magnitudo {selected.quake.magnitude}</h3>
-                <dl>
-                  <div>
-                    <dt>Lokasi</dt>
-                    <dd>{selected.quake.wilayah}</dd>
-                  </div>
-                  <div>
-                    <dt>Koordinat</dt>
-                    <dd className="sn-mono">
-                      {selected.quake.lat.toFixed(2)}, {selected.quake.lon.toFixed(2)}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Waktu</dt>
-                    <dd>{formatDate(selected.quake.dateTime)}</dd>
-                  </div>
-                  <div>
-                    <dt>Keadaan</dt>
-                    <dd>
-                      Kedalaman {selected.quake.kedalaman}
-                      {selected.quake.potensi ? ` · ${selected.quake.potensi}` : ""}
-                    </dd>
-                  </div>
-                </dl>
-              </>
-            ) : null}
-
-            {selected.kind === "report" ? (
-              <>
-                <p className="sn-survey-kind">Laporan warga</p>
-                <h3>{disasterLabel(selected.report.disaster_type)}</h3>
-                <dl>
-                  <div>
-                    <dt>Lokasi</dt>
-                    <dd>{selected.report.location_detail}, {selected.report.province}</dd>
-                  </div>
-                  {selected.report.latitude !== null && selected.report.longitude !== null ? (
-                    <div>
-                      <dt>Koordinat</dt>
-                      <dd className="sn-mono">
-                        {selected.report.latitude.toFixed(4)}, {selected.report.longitude.toFixed(4)}
-                      </dd>
-                    </div>
-                  ) : null}
-                  <div>
-                    <dt>Waktu</dt>
-                    <dd>{formatDate(selected.report.created_at)}</dd>
-                  </div>
-                  <div>
-                    <dt>Status</dt>
-                    <dd>{severityLabel(selected.report.severity)} · {selected.report.verified_count} verifikasi</dd>
-                  </div>
-                </dl>
-                <p className="sn-survey-note">{selected.report.description}</p>
-              </>
-            ) : null}
-
-            {selected.kind === "shelter" ? (
-              <>
-                <p className="sn-survey-kind">Posko evakuasi</p>
-                <h3>{selected.shelter.name}</h3>
-                <dl>
-                  <div>
-                    <dt>Lokasi</dt>
-                    <dd>{selected.shelter.address}, {selected.shelter.city}</dd>
-                  </div>
-                  <div>
-                    <dt>Koordinat</dt>
-                    <dd className="sn-mono">
-                      {selected.shelter.latitude.toFixed(4)}, {selected.shelter.longitude.toFixed(4)}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Kapasitas</dt>
-                    <dd>{selected.shelter.capacity} orang · {selected.shelter.status}</dd>
-                  </div>
-                  {selected.shelter.phone ? (
-                    <div>
-                      <dt>Kontak</dt>
-                      <dd>{selected.shelter.phone}</dd>
-                    </div>
-                  ) : null}
-                </dl>
-              </>
-            ) : null}
+            {selected.kind === "shelter" && (
+              <dl className="sn-survey-specs">
+                <div>
+                  <dt>Koordinat</dt>
+                  <dd className="sn-mono">
+                    {selected.shelter.latitude.toFixed(3)},{" "}
+                    {selected.shelter.longitude.toFixed(3)}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Kapasitas</dt>
+                  <dd className="sn-mono">{selected.shelter.capacity} jiwa</dd>
+                </div>
+                <div>
+                  <dt>Status</dt>
+                  <dd>{selected.shelter.status}</dd>
+                </div>
+                <div>
+                  <dt>Alamat</dt>
+                  <dd>
+                    {selected.shelter.address}, {selected.shelter.city}
+                  </dd>
+                </div>
+              </dl>
+            )}
           </aside>
-        ) : null}
+        )}
       </div>
 
-      <div className="sn-map-legend" aria-label="Legenda peta">
-        <span><i className="sn-legend-quake" /> Gempa</span>
-        <span><i className="sn-legend-report" /> Laporan warga</span>
-        <span><i className="sn-legend-shelter" /> Posko evakuasi</span>
+      <div className="sn-map-legend">
+        <span>
+          <i className="sn-legend-dot is-quake" aria-hidden="true" />
+          Gempa BMKG
+        </span>
+        <span>
+          <i className="sn-legend-dot is-report" aria-hidden="true" />
+          Laporan warga
+        </span>
+        <span>
+          <i className="sn-legend-dot is-shelter" aria-hidden="true" />
+          Posko evakuasi
+        </span>
       </div>
     </section>
   );
