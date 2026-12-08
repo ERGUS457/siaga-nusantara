@@ -33,7 +33,8 @@ type UserLocation = {
 };
 
 const INDONESIA_CENTER: [number, number] = [-2.5, 118.0];
-const INDONESIA_ZOOM = 5;
+const getDefaultZoom = () =>
+  typeof window !== "undefined" && window.innerWidth < 640 ? 4 : 5;
 
 const BASEMAP_TILES: Record<Basemap, { url: string; attribution: string }> = {
   street: {
@@ -170,8 +171,8 @@ export default function IndonesiaSurveyMap({
       leafletRef.current = L;
       const map = L.map(containerRef.current, {
         center: INDONESIA_CENTER,
-        zoom: INDONESIA_ZOOM,
-        minZoom: 4,
+        zoom: getDefaultZoom(),
+        minZoom: 3,
         maxZoom: 18,
         zoomControl: true,
         scrollWheelZoom: true,
@@ -398,7 +399,7 @@ export default function IndonesiaSurveyMap({
   };
 
   const handleResetView = () => {
-    mapRef.current?.flyTo(INDONESIA_CENTER, INDONESIA_ZOOM, { duration: 0.6 });
+    mapRef.current?.flyTo(INDONESIA_CENTER, getDefaultZoom(), { duration: 0.6 });
   };
 
   return (
