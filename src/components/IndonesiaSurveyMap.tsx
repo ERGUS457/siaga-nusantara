@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Layers, MapPin, RotateCcw, X } from "lucide-react";
+import { Layers, LocateFixed, MapPin, RotateCcw, X } from "lucide-react";
 import type LType from "leaflet";
 import type {
   BmkgQuake,
@@ -26,6 +26,12 @@ type SelectedItem =
   | { kind: "report"; report: DisasterReport }
   | { kind: "shelter"; shelter: EmergencyShelter };
 
+type UserLocation = {
+  lat: number;
+  lon: number;
+  accuracy: number;
+};
+
 const INDONESIA_CENTER: [number, number] = [-2.5, 118.0];
 const INDONESIA_ZOOM = 5;
 
@@ -41,6 +47,17 @@ const BASEMAP_TILES: Record<Basemap, { url: string; attribution: string }> = {
       '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a>, <a href="https://opentopomap.org" target="_blank" rel="noreferrer">OpenTopoMap</a>',
   },
 };
+
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number) {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
 
 function formatDate(value: string) {
   const parsed = new Date(value);
@@ -73,14 +90,22 @@ export default function IndonesiaSurveyMap({
   const [manualSelection, setManualSelection] = useState<SelectedItem | null>(
     null
   );
-  const [dismissedQuakeId, setDismissedQuakeId] = useState<string | null>(null);
+  const [dismissedQuakeId, setDismissedQuakeId] = useState<string | null>(
+    selectedQuakeId ?? null
+  );
   const [mapReady, setMapReady] = useState(false);
+
+  const [userLoc, setUserLoc] = useState<UserLocation | null>(null);
+  const [locLoading, setLocLoading] = useState(false);
+  const [locError, setLocError] = useState("");
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const leafletRef = useRef<typeof LType | null>(null);
   const mapRef = useRef<LType.Map | null>(null);
   const tileLayerRef = useRef<LType.TileLayer | null>(null);
   const markersGroupRef = useRef<LType.LayerGroup | null>(null);
+  const userLayerRef = useRef<LType.LayerGroup | null>(null);
+  const initialQuakeIdRef = useRef<string | null>(selectedQuakeId ?? null);
 
   const validReports = useMemo(
     () =>
@@ -92,6 +117,14 @@ export default function IndonesiaSurveyMap({
     [reports]
   );
 
+  // When user clicks a different quake from the external table, open its card
+  useEffect(() => {
+    if (selectedQuakeId && selectedQuakeId !== initialQuakeIdRef.current) {
+      setDismissedQuakeId(null);
+      setManualSelection(null);
+    }
+  }, [selectedQuakeId]);
+
   const selected = useMemo<SelectedItem | null>(() => {
     if (manualSelection) return manualSelection;
     if (selectedQuakeId && selectedQuakeId !== dismissedQuakeId) {
@@ -100,6 +133,26 @@ export default function IndonesiaSurveyMap({
     }
     return null;
   }, [dismissedQuakeId, manualSelection, quakes, selectedQuakeId]);
+
+  const nearestSummary = useMemo(() => {
+    if (!userLoc) return null;
+    const latestQuake = quakes[0] ?? null;
+    const quakeDist = latestQuake
+      ? Math.round(
+          haversineKm(userLoc.lat, userLoc.lon, latestQuake.lat, latestQuake.lon)
+        )
+      : null;
+
+    let nearestShelter: { shelter: EmergencyShelter; distKm: number } | null =
+      null;
+    for (const s of shelters) {
+      const d = haversineKm(userLoc.lat, userLoc.lon, s.latitude, s.longitude);
+      if (!nearestShelter || d < nearestShelter.distKm) {
+        nearestShelter = { shelter: s, distKm: Math.round(d) };
+      }
+    }
+    return { latestQuake, quakeDist, nearestShelter };
+  }, [quakes, shelters, userLoc]);
 
   const showQuakes = layer === "all" || layer === "quakes";
   const showReports = layer === "all" || layer === "reports";
@@ -130,10 +183,12 @@ export default function IndonesiaSurveyMap({
       }).addTo(map);
 
       const group = L.layerGroup().addTo(map);
+      const userGroup = L.layerGroup().addTo(map);
 
       mapRef.current = map;
       tileLayerRef.current = tiles;
       markersGroupRef.current = group;
+      userLayerRef.current = userGroup;
       setMapReady(true);
     }
 
@@ -146,6 +201,7 @@ export default function IndonesiaSurveyMap({
         mapRef.current = null;
         tileLayerRef.current = null;
         markersGroupRef.current = null;
+        userLayerRef.current = null;
       }
     };
   }, []);
@@ -165,7 +221,7 @@ export default function IndonesiaSurveyMap({
     }).addTo(map);
   }, [basemap, mapReady]);
 
-  // Render markers whenever data/filter/selection changes
+  // Render disaster/report/shelter markers
   useEffect(() => {
     const L = leafletRef.current;
     const group = markersGroupRef.current;
@@ -257,16 +313,89 @@ export default function IndonesiaSurveyMap({
     validReports,
   ]);
 
+  // Render user GPS location marker
+  useEffect(() => {
+    const L = leafletRef.current;
+    const userGroup = userLayerRef.current;
+    if (!mapReady || !L || !userGroup) return;
+
+    userGroup.clearLayers();
+    if (!userLoc) return;
+
+    const accuracyRadius = Math.min(Math.max(userLoc.accuracy, 50), 5000);
+    L.circle([userLoc.lat, userLoc.lon], {
+      radius: accuracyRadius,
+      className: "sn-user-accuracy-ring",
+      weight: 1.5,
+      fillOpacity: 0.16,
+    }).addTo(userGroup);
+
+    const userIcon = L.divIcon({
+      className: "sn-leaflet-pin-wrap",
+      html: `<span class="sn-lpin sn-lpin--user" title="Lokasi Anda"></span>`,
+      iconSize: [22, 22],
+      iconAnchor: [11, 11],
+    });
+    const marker = L.marker([userLoc.lat, userLoc.lon], {
+      icon: userIcon,
+      zIndexOffset: 1500,
+    });
+    marker.bindTooltip("Lokasi Anda saat ini", {
+      direction: "top",
+      offset: [0, -12],
+    });
+    marker.addTo(userGroup);
+  }, [mapReady, userLoc]);
+
   // Smoothly pan to quake when selected from external table
   useEffect(() => {
     const map = mapRef.current;
-    if (!mapReady || !map || !selectedQuakeId) return;
+    if (
+      !mapReady ||
+      !map ||
+      !selectedQuakeId ||
+      selectedQuakeId === initialQuakeIdRef.current
+    ) {
+      return;
+    }
     const quake = quakes.find((q) => q.id === selectedQuakeId);
     if (!quake) return;
     map.flyTo([quake.lat, quake.lon], Math.max(map.getZoom(), 6), {
       duration: 0.75,
     });
   }, [mapReady, quakes, selectedQuakeId]);
+
+  const handleLocateMe = () => {
+    setLocError("");
+    if (!navigator.geolocation) {
+      setLocError("Perangkat atau browser tidak mendukung akses GPS.");
+      return;
+    }
+    setLocLoading(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const next: UserLocation = {
+          lat: pos.coords.latitude,
+          lon: pos.coords.longitude,
+          accuracy: pos.coords.accuracy,
+        };
+        setUserLoc(next);
+        setLocLoading(false);
+        mapRef.current?.flyTo([next.lat, next.lon], 10, { duration: 0.85 });
+      },
+      (err) => {
+        setLocLoading(false);
+        if (err.code === err.PERMISSION_DENIED) {
+          setLocError(
+            "Izin lokasi ditolak. Aktifkan izin lokasi di browser agar posisi Anda tampil di peta."
+          );
+        } else {
+          setLocError("Gagal mengambil lokasi GPS. Coba lagi di tempat terbuka.");
+        }
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 }
+    );
+  };
 
   const handleResetView = () => {
     mapRef.current?.flyTo(INDONESIA_CENTER, INDONESIA_ZOOM, { duration: 0.6 });
@@ -287,6 +416,15 @@ export default function IndonesiaSurveyMap({
         </div>
 
         <div className="sn-map-filters" role="group" aria-label="Filter lapisan peta">
+          <button
+            type="button"
+            className={`sn-filter sn-filter--locate${userLoc ? " is-active" : ""}`}
+            onClick={handleLocateMe}
+            disabled={locLoading}
+          >
+            <LocateFixed size={15} aria-hidden="true" />
+            {locLoading ? "Mencari GPS..." : "Lokasi saya"}
+          </button>
           {(
             [
               ["all", "Semua"],
@@ -327,6 +465,40 @@ export default function IndonesiaSurveyMap({
           </button>
         </div>
       </div>
+
+      {locError ? (
+        <div className="sn-loc-banner sn-loc-banner--error" role="alert">
+          {locError}
+        </div>
+      ) : null}
+
+      {userLoc && nearestSummary ? (
+        <div className="sn-loc-banner" aria-live="polite">
+          <span>
+            <strong>Lokasi Anda:</strong>{" "}
+            <span className="sn-mono">
+              {userLoc.lat.toFixed(4)}, {userLoc.lon.toFixed(4)}
+            </span>
+          </span>
+          {nearestSummary.quakeDist !== null && nearestSummary.latestQuake ? (
+            <span>
+              Jarak ke gempa terbaru (M{" "}
+              {nearestSummary.latestQuake.magnitude.toFixed(1)}):{" "}
+              <strong className="sn-mono">{nearestSummary.quakeDist} km</strong>
+            </span>
+          ) : null}
+          {nearestSummary.nearestShelter ? (
+            <span>
+              Posko terdekat:{" "}
+              <strong>{nearestSummary.nearestShelter.shelter.name}</strong> (
+              <span className="sn-mono">
+                {nearestSummary.nearestShelter.distKm} km
+              </span>
+              )
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="sn-map-canvas">
         <div
@@ -468,6 +640,10 @@ export default function IndonesiaSurveyMap({
         <span>
           <i className="sn-legend-dot is-shelter" aria-hidden="true" />
           Posko evakuasi
+        </span>
+        <span>
+          <i className="sn-legend-dot is-user" aria-hidden="true" />
+          Lokasi Anda
         </span>
       </div>
     </section>

@@ -143,10 +143,58 @@
   border-bottom-color: var(--color-ink);
 }
 
+.sn-lpin--user {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--color-water);
+  border: 3px solid var(--color-paper-2);
+  box-shadow: 0 0 0 2px var(--color-ink), var(--shadow-card);
+}
+
+.sn-user-accuracy-ring {
+  stroke: var(--color-water);
+  fill: var(--color-water);
+}
+
+.sn-filter--locate {
+  border-color: var(--color-ink);
+  font-weight: 500;
+}
+
+.sn-filter--locate:disabled {
+  background: var(--color-paper-3);
+  color: var(--color-muted);
+  border-color: var(--color-rule);
+  cursor: not-allowed;
+}
+
+.sn-loc-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs) var(--space-md);
+  padding: var(--space-sm) var(--space-md);
+  background: var(--color-green-soft);
+  border-bottom: 1px solid var(--color-rule);
+  font-size: var(--text-xs);
+  color: var(--color-ink);
+}
+
+.sn-loc-banner--error {
+  background: var(--color-accent-soft);
+  color: var(--color-ink);
+}
+
 .sn-map-filters .sn-filter {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2xs);
+}
+
+.sn-legend-dot.is-user {
+  border-radius: 999px;
+  background: var(--color-water);
+  border: 2px solid var(--color-ink);
 }
 
 .sn-survey-card {
@@ -162,6 +210,36 @@
   background: var(--color-sheet);
   box-shadow: var(--shadow-lift);
   padding: var(--space-lg);
+}
+
+@media (max-width: 48rem) {
+  .sn-map-toolbar {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .sn-map-filters {
+    justify-content: flex-start;
+  }
+
+  .sn-map-canvas {
+    min-height: 0;
+  }
+
+  .sn-leaflet-host {
+    height: 360px;
+  }
+
+  .sn-survey-card {
+    position: static;
+    width: 100%;
+    max-height: none;
+    border-radius: 0;
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
+    box-shadow: none;
+  }
 }
 
 .sn-survey-card-close,
